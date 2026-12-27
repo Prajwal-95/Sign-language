@@ -3,6 +3,7 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -27,6 +28,14 @@ class Settings(BaseSettings):
     CONFIDENCE_THRESHOLD: float = 0.60
     DATASET_RAW_PATH: Path = PROJECT_ROOT / "dataset" / "raw"
     DATASET_PROCESSED_PATH: Path = PROJECT_ROOT / "dataset" / "processed"
+
+    @field_validator("MODEL_PATH", "FEATURES_PATH", "DATASET_RAW_PATH", "DATASET_PROCESSED_PATH", mode="before")
+    @classmethod
+    def _resolve_relative(cls, v):
+        p = Path(v)
+        if not p.is_absolute():
+            p = (BACKEND_DIR / p).resolve()
+        return p
 
     @property
     def allowed_origins_list(self) -> list[str]:

@@ -84,8 +84,8 @@ class WordRecognizer:
         input_size = int(ckpt.get("input_size", 64))
         self._seq_len = seq_len
 
-        # Rebuild the same architecture as scripts/train_lstm.py
-        from scripts.train_lstm import SignGRU
+        # Rebuild the same architecture (shared, inference-safe module).
+        from ml.model import SignGRU
 
         model = SignGRU(input_size, hidden, n_classes)
         model.load_state_dict(ckpt["state_dict"])

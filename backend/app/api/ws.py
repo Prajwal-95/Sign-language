@@ -23,6 +23,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from app.core.config import settings
+
 logger = logging.getLogger("isl-app")
 
 router = APIRouter()
@@ -39,6 +41,11 @@ def _dumps(obj) -> str:
 
 @router.websocket("/ws/predict")
 async def ws_predict(websocket: WebSocket) -> None:
+    origin = websocket.headers.get("origin")
+    allowed = settings.allowed_origins_list
+    if origin and origin not in allowed:
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     recognizer = getattr(websocket.app.state, "recognizer", None)
 

@@ -9,9 +9,14 @@ Serves:
 
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.core.config import PROJECT_ROOT, settings
 
 from app.api.ws import router as ws_router
 from app.api.record import router as record_router
@@ -72,8 +77,13 @@ app.include_router(ws_router)
 app.include_router(record_router)
 
 
+FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+
+
 @app.get("/")
 def root():
+    if FRONTEND_DIST.is_dir() and (FRONTEND_DIST / "index.html").is_file():
+        return FileResponse(FRONTEND_DIST / "index.html")
     return {
         "app": "ISL-to-Speech Backend",
         "status": "running",
@@ -81,6 +91,13 @@ def root():
         "health": "/health",
         "predict": "ws://<host>:8000/ws/predict",
     }
+
+
+if FRONTEND_DIST.is_dir() and (FRONTEND_DIST / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")
+
+
+
 
 
 @app.get("/health")
@@ -96,3 +113,20 @@ def health():
         "model_path": str(settings.MODEL_PATH),
         "version": app.version,
     }
+
+
+@app.get("/{full_path:path}")
+def spa_fallback(full_path: str):
+    if full_path.startswith(("api/", "ws/", "health", "docs", "openapi.json")):
+        raise HTTPException(status_code=404, detail="Not found")
+    if FRONTEND_DIST.is_dir():
+        candidate = FRONTEND_DIST / full_path
+        if candidate.is_file():
+            return FileResponse(candidate)
+        index = FRONTEND_DIST / "index.html"
+        if index.is_file():
+            return FileResponse(index)
+    raise HTTPException(status_code=404, detail="Not found")
+
+
+

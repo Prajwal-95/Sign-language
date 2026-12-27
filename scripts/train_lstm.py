@@ -35,6 +35,7 @@ import torch.nn as nn  # noqa: E402
 from ml.custom_vocab import full_vocab  # noqa: E402
 from ml.dataset_seq import load_sequences, split_sequences  # noqa: E402
 from ml.sequences import augment_sequence  # noqa: E402
+from ml.model import SignGRU  # noqa: E402
 
 SEQ_DIR = PROJECT_ROOT / "dataset" / "seq"
 MODELS_DIR = PROJECT_ROOT / "models"
