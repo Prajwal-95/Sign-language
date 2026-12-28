@@ -153,6 +153,19 @@ async def guard(request: Request, call_next):
         log.warning("rejected cross-origin request from %s", origin)
         return JSONResponse({"ok": False, "error": "origin not allowed"}, status_code=403)
 
+    # Some JSON files are written with a UTF-8 BOM (\\ufeff) at offset 0.
+    # FastAPI's JSON parser rejects it as invalid, returning 422 — the exact
+    # failure the app saw for Kannada. Strip it transparently so a payload
+    # saved from a text editor is treated the same as one produced by code.
+    if request.method in ("POST", "PUT", "PATCH"):
+        body = await request.body()
+        if body.startswith(b"\xef\xbb\xbf"):
+            log.info("stripping UTF-8 BOM from request body")
+            request = Request(
+                request.scope,
+                receive=lambda: {"type": "http.request", "body": body[3:], "more_body": False},
+            )
+
     if request.method == "OPTIONS":
         response = Response(status_code=204)
     else:

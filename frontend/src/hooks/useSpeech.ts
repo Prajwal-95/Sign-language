@@ -10,7 +10,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { ttsController } from '../services/tts'
-import type { SpeechLanguage, SpeechState } from '../services/tts'
+import type { SpeakOutcome, SpeechLanguage, SpeechState } from '../services/tts'
 
 export interface UseSpeech {
   phase: SpeechState['phase']
@@ -31,7 +31,7 @@ export interface UseSpeech {
     text: string,
     language: SpeechLanguage,
     overrides?: { rate?: number; pitch?: number; dedupeKey?: string; force?: boolean },
-  ) => Promise<void>
+  ) => Promise<SpeakOutcome>
   stop: () => void
   /** Re-probe providers after the user changes the setup. */
   retry: () => Promise<void>
@@ -50,9 +50,7 @@ export function useSpeech(controller = ttsController): UseSpeech {
   }, [controller])
 
   const speak = useCallback<UseSpeech['speak']>(
-    async (text, language, overrides) => {
-      await controller.speak(text, language, overrides)
-    },
+    (text, language, overrides) => controller.speak(text, language, overrides),
     [controller],
   )
 

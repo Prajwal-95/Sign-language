@@ -34,9 +34,13 @@ interface Props {
   videoRef: React.RefObject<HTMLVideoElement | null>
   landmarksRef: React.MutableRefObject<number[][][] | null>
   active: boolean
+  /** Whether the video is displayed mirrored (selfie/front camera). When false
+   * (rear camera) the landmarks are drawn in their natural orientation so the
+   * skeleton stays aligned with the unmirrored preview. */
+  mirrored?: boolean
 }
 
-export default function HandOverlay({ videoRef, landmarksRef, active }: Props) {
+export default function HandOverlay({ videoRef, landmarksRef, active, mirrored = true }: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
 
   useEffect(() => {
@@ -61,10 +65,14 @@ export default function HandOverlay({ videoRef, landmarksRef, active }: Props) {
           if (hands) {
             for (let hi = 0; hi < hands.length; hi++) {
               const lm = hands[hi]
-              // The video is DISPLAYED mirrored (scaleX(-1) CSS), but MediaPipe
-              // reads the unflipped frame data. So flip the x coordinate to
-              // align the skeleton with what the user sees (selfie view).
-              const pts = lm.map(([x, y]) => ({ x: (1 - x) * w, y: y * h }))
+              // MediaPipe reads the UNflipped frame data. When the preview is
+              // selfie-mirrored (front camera) flip x so the skeleton lines up
+              // with what the user sees; on a rear camera the preview is NOT
+              // mirrored, so draw landmarks as-is.
+              const pts = lm.map(([x, y]) => {
+                const flipX = mirrored ? 1 - x : x
+                return { x: flipX * w, y: y * h }
+              })
               // connections
               ctx.lineWidth = 2.5
               ctx.lineCap = 'round'

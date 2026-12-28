@@ -18,11 +18,12 @@ def main() -> int:
     print(f"Downloading voice models into {MODEL_DIR}")
 
     engine = MmsEngine()
-    loaded = engine.warm_up(LANGUAGES)
-    for language, ok in loaded.items():
-        print(f"  {language}: {'ready' if ok else 'FAILED'}")
+    loaded = engine.warm_up(LANGUAGES)  # list[str]: languages that loaded OK
+    ready = set(loaded)
+    for language in LANGUAGES:
+        print(f"  {language}: {'ready' if language in ready else 'FAILED'}")
 
-    if not any(loaded.values()):
+    if not ready:
         print("\nNo model could be downloaded. Check your internet connection.", file=sys.stderr)
         return 1
 

@@ -276,7 +276,15 @@ class MmsEngine(BaseEngine):
                 inputs = tokenizer(chunk, return_tensors="pt")
                 try:
                     with pass_lock:
-                        output = model(**inputs, speaking_rate=max(0.5, min(2.0, rate)))
+                        try:
+                            output = model(**inputs, speaking_rate=max(0.5, min(2.0, rate)))
+                        except TypeError as exc:
+                            # Older/newer transformers builds drop `speaking_rate`
+                            # from VitsModel.forward(): fall back to the default
+                            # speaking rate instead of failing the request.
+                            if 'speaking_rate' not in str(exc):
+                                raise
+                            output = model(**inputs)
                 except RuntimeError as exc:
                     # Catch any residual narrow/pad crash and convert it to a
                     # recoverable EngineError so the HTTP layer returns 4xx/5xx

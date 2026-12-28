@@ -238,6 +238,55 @@ describe('rejecting other people\'s hands', () => {
     assert.equal(result.handAssociations[0].reason, 'depth_mismatch')
   })
 
+  it('rejects a bystander hand that appears at the centre while the primary is signing', async () => {
+    // Realistic case: the centre user is signing (their larger hand establishes
+    // the ratio), then a bystander's SMALLER hand appears at the centre too. The
+    // learned depth gate keeps the primary hand and rejects the intruder.
+    await prime(tracker, [face(CENTRED)], 4)
+    const first = await tracker.processFrame(
+      detector([face(CENTRED)]),
+      VIDEO,
+      [hand(0.5, 0.55, CENTRED_HAND_SCALE)],
+      500,
+    )
+    assert.equal(first.primaryHands.length, 1, 'the primary user is tracked')
+
+    const result = await tracker.processFrame(
+      detector([face(CENTRED)]),
+      VIDEO,
+      [hand(0.5, 0.55, CENTRED_HAND_SCALE), hand(0.45, 0.5, BEHIND_HAND_SCALE, 'Left')],
+      533,
+    )
+    assert.equal(result.primaryHands.length, 1, 'only the primary hand is kept')
+    assert.equal(result.primaryHands[0].handedness, 'Right')
+    const intruder = result.handAssociations.find((h) => h.hand.handedness === 'Left')
+    assert.equal(intruder?.isPrimary, false, 'the bystander hand must not be primary')
+    assert.equal(intruder?.reason, 'depth_mismatch')
+  })
+
+  it('rejects a smaller person-behind hand at the centre once the primary size is learned', async () => {
+    // After the real user has signed once, the gate is tight. A person standing
+    // BEHIND them (farther away, so a smaller apparent hand) who reaches into the
+    // centre is rejected by the learned depth gate - not recognised.
+    await prime(tracker, [face(CENTRED)], 4)
+    const first = await tracker.processFrame(
+      detector([face(CENTRED)]),
+      VIDEO,
+      [hand(0.5, 0.55, CENTRED_HAND_SCALE)],
+      500,
+    )
+    assert.equal(first.primaryHands.length, 1, 'the primary user is accepted')
+
+    const behind = await tracker.processFrame(
+      detector([face(CENTRED)]),
+      VIDEO,
+      [hand(0.5, 0.5, BEHIND_HAND_SCALE)],
+      533,
+    )
+    assert.equal(behind.primaryHands.length, 0, 'the person behind must be ignored')
+    assert.equal(behind.handAssociations[0].reason, 'depth_mismatch')
+  })
+
   it('accepts both of the centre user\'s hands', async () => {
     await prime(tracker, [face(CENTRED)], 4)
     const result = await tracker.processFrame(
@@ -418,20 +467,124 @@ describe('no stale hands leak through', () => {
   })
 })
 
+describe('between detection frames', () => {
+  it('drops bystanders on associateHands frames, not just processFrame frames', async () => {
+    await prime(tracker, [face(CENTRED), face(BEHIND_LEFT)], 4)
+
+    // Establish a track and a cached detection with both people present.
+    const detected = await tracker.processFrame(
+      detector([face(CENTRED), face(BEHIND_LEFT)]),
+      VIDEO,
+      [hand(0.5, 0.55, CENTRED_HAND_SCALE, 'Right'), hand(0.15, 0.45, BEHIND_HAND_SCALE, 'Left')],
+      500,
+    )
+    assert.equal(detected.primaryHands.length, 1)
+    assert.equal(detected.primaryHands[0].handedness, 'Right')
+
+    // The hook's non-detection path: no new face detection, same hands.
+    const between = tracker.associateHands([
+      hand(0.5, 0.55, CENTRED_HAND_SCALE, 'Right'),
+      hand(0.15, 0.45, BEHIND_HAND_SCALE, 'Left'),
+    ])
+    assert.equal(between.primaryHands.length, 1, 'the bystander must be dropped between detections')
+    assert.equal(between.primaryHands[0].handedness, 'Right')
+    const bystander = between.handAssociations.find((h) => h.hand.handedness === 'Left')
+    assert.equal(bystander?.isPrimary, false)
+    assert.equal(bystander?.reason, 'hand_belongs_to_another_person')
+  })
+
+  it('keeps accepting the primary hand when the face is not re-detected between frames', async () => {
+    await prime(tracker, [face(CENTRED)], 4)
+    await tracker.processFrame(
+      detector([face(CENTRED)]),
+      VIDEO,
+      [hand(0.5, 0.55, CENTRED_HAND_SCALE)],
+      500,
+    )
+    const between = tracker.associateHands([hand(0.5, 0.55, CENTRED_HAND_SCALE)])
+    assert.equal(between.primaryHands.length, 1)
+    assert.equal(between.primaryHands[0].landmarks[0][0], 0.5)
+  })
+
+  it('continues through a briefly missed face detection', async () => {
+    await prime(tracker, [face(CENTRED)], 4)
+    await tracker.processFrame(
+      detector([face(CENTRED)]),
+      VIDEO,
+      [hand(0.5, 0.55, CENTRED_HAND_SCALE)],
+      500,
+    )
+    // Face detection would have missed the face (blink/turn) but the hand is here.
+    const missedFace = await tracker.processFrame(
+      detector([]),
+      VIDEO,
+      [hand(0.5, 0.55, CENTRED_HAND_SCALE)],
+      533,
+    )
+    assert.equal(missedFace.primaryHands.length, 1)
+    // The very next frame uses only the cached identity (the hook's non-detection path).
+    const after = tracker.associateHands([hand(0.5, 0.55, CENTRED_HAND_SCALE)])
+    assert.equal(after.primaryHands.length, 1)
+  })
+
+  it('sends an empty payload when the primary hands disappear between detections', async () => {
+    await prime(tracker, [face(CENTRED)], 4)
+    await tracker.processFrame(
+      detector([face(CENTRED)]),
+      VIDEO,
+      [hand(0.5, 0.55, CENTRED_HAND_SCALE)],
+      500,
+    )
+    const idle = tracker.associateHands([])
+    assert.equal(idle.primaryHands.length, 0)
+    assert.equal(idle.handAssociations.length, 0)
+  })
+
+  it('never lets a bystander through across a full detection/non-detection cycle', async () => {
+    await prime(tracker, [face(CENTRED), face(BEHIND_LEFT)], 4)
+    const primary = hand(0.5, 0.55, CENTRED_HAND_SCALE, 'Right')
+    const bystander = hand(0.15, 0.45, BEHIND_HAND_SCALE, 'Left')
+    for (let frame = 0; frame < 12; frame++) {
+      const hands = [primary, bystander]
+      const result =
+        frame % 3 === 0
+          ? await tracker.processFrame(
+              detector([face(CENTRED), face(BEHIND_LEFT)]),
+              VIDEO,
+              hands,
+              500 + frame * 33,
+            )
+          : tracker.associateHands(hands)
+      assert.equal(result.primaryHands.length, 1, `frame ${frame}: only the primary hand may be sent`)
+      assert.equal(result.primaryHands[0].handedness, 'Right')
+      assert.equal(
+        result.handAssociations.find((h) => h.hand.handedness === 'Left')?.isPrimary,
+        false,
+        `frame ${frame}: the bystander must stay rejected`,
+      )
+    }
+  })
+})
+
 /* ------------------------------------------------------------------ */
 /* Coordinate system                                                   */
 /* ------------------------------------------------------------------ */
 
 describe('coordinates', () => {
   it('uses MediaPipe model space, not the mirrored preview', async () => {
-    // A person at model x = 0.2 is on the model-left. Mirroring is applied by CSS
-    // for display only, so the tracker must treat 0.2 as off-centre - if it
-    // mirrored internally, this face would look centred and win.
-    const modelLeft: FaceSpec = { cx: 0.2, cy: 0.3, w: 0.2, h: 0.24 }
+    // A person at model x = 0.32 is on the model-left, but still inside the
+    // strict centre band so they remain eligible. Mirroring is applied by CSS
+    // for display only, so the tracker must treat 0.32 as left-of-centre - if it
+    // mirrored internally, this face would read as 0.68 and the assertion below
+    // would fail.
+    const modelLeft: FaceSpec = { cx: 0.32, cy: 0.3, w: 0.2, h: 0.24 }
     await prime(tracker, [face(modelLeft)], 4)
     const result = await tracker.processFrame(detector([face(modelLeft)]), VIDEO, [], 500)
     assert.ok(result.primaryFace)
-    assert.equal(result.primaryFace.centerX, 0.2)
+    assert.ok(
+      Math.abs(result.primaryFace.centerX - 0.32) < 1e-6,
+      'model-space x must be preserved (not mirrored to 0.68)',
+    )
     // A truly centred face must out-score the model-left one.
     const centredScore = scoreFace(faceBox(CENTRED))
     const leftScore = scoreFace(faceBox(modelLeft))
@@ -439,6 +592,21 @@ describe('coordinates', () => {
       centredScore > leftScore,
       `centred ${centredScore} must beat model-left ${leftScore}`,
     )
+  })
+
+  it('rejects an off-centre face as primary even when it is the only person', async () => {
+    // STRICT: somebody sitting well to the side must never be recognised, even
+    // with nobody else in frame. Their hands are dropped, not guessed at.
+    const sideOnly: FaceSpec = { cx: 0.12, cy: 0.3, w: 0.2, h: 0.24 }
+    await prime(tracker, [face(sideOnly)], 4)
+    const result = await tracker.processFrame(
+      detector([face(sideOnly)]),
+      VIDEO,
+      [hand(0.12, 0.55, CENTRED_HAND_SCALE)],
+      500,
+    )
+    assert.equal(result.primaryFace, null, 'a side person must not become primary')
+    assert.equal(result.primaryHands.length, 0, 'a side person\'s hands must be ignored')
   })
 
   it('normalises face boxes from pixel detector output', async () => {

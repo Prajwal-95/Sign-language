@@ -8,6 +8,7 @@ import {
   speechPlanForSign,
 } from '../services/translation'
 import { createLatestHandler } from '../services/latestHandler'
+import { speakSignWithClip } from '../services/speechFallback'
 import { useOutputLanguage } from './useOutputLanguage'
 import type { SpeechLanguage } from '../services/tts'
 import { useSpeech } from './useSpeech'
@@ -123,6 +124,23 @@ export function useSignRecognition({ apiBase, videoRef }: UseSignRecognitionArgs
     setConfidence(0)
   }, [])
 
+  // Play one accepted sign: bundled Kannada clip first, speech fallback when
+  // the clip is skipped/failed. Shared by the immediate and debounced paths so
+  // both inspect playClipsInOrder's `skipped` result instead of relying on a
+  // rejection that never happens. The sentence buffer is never touched.
+  const speakAcceptedSign = useCallback(
+    async (signId: string, language: SpeechLanguage) => {
+      const result = await speakSignWithClip(signId, language, speakText)
+      if (result.error) {
+        // The failed fallback has already published its own TtsError to the
+        // speech controller, which ControlsCard renders. The sentence buffer
+        // is deliberately untouched, so the word stays on screen.
+        console.warn('[SignRec] Auto-speak could not produce audio:', result.error.message)
+      }
+    },
+    [speakText],
+  )
+
   // ------------------------------------------------------------------ #
   // Called for every prediction received from the backend.
   const onPrediction = useCallback(
@@ -163,12 +181,16 @@ export function useSignRecognition({ apiBase, videoRef }: UseSignRecognitionArgs
 
           const plan = speechPlanForSign(signId, language)
           if (plan.text) {
-            void speakText(plan.text, language, { dedupeKey: `${language}:${signId}` })
+            // Play the bundled clip (Kannada) or use the speech pipeline
+            // (English/Hindi and any sign without a clip). The helper inspects
+            // playClipsInOrder's `skipped` array and falls back when the clip
+            // could not play, so a broken clip never silently drops the word.
+            void speakAcceptedSign(signId, language)
           }
         }
       }
     },
-    [language, updateSentenceFromIds, speakText],
+    [language, updateSentenceFromIds, speakAcceptedSign],
   )
 
   // The socket is created once per session but must always invoke the newest
@@ -212,15 +234,14 @@ export function useSignRecognition({ apiBase, videoRef }: UseSignRecognitionArgs
               landmarks: lmList.map((p) => [p.x, p.y, p.z ?? 0]),
             }))
 
-            // Update landmarks for drawing (all hands for visualization)
-            landmarksRef.current = (handResult.landmarks ?? []).map((lmList) =>
-              lmList.map((p) => [p.x, p.y, p.z ?? 0]),
-            )
-
             // Determine which hands belong to the primary user.
-            // Face detection is expensive — run it only every FACE_DETECT_EVERY-th frame.
-            let primaryHands: HandData[] = allHands
-            if (frameCounterRef.current % FACE_DETECT_EVERY === 0 && allHands.length > 0) {
+            // Face detection is expensive, so it runs only every FACE_DETECT_EVERY-th
+            // frame; on every OTHER frame we still filter hands against the cached
+            // detection via associateHands(). This guarantees ONLY the seated user's
+            // hands are ever sent to the backend — a bystander's hands are dropped on
+            // EVERY frame, not just the detection frames.
+            let primaryHands: HandData[] = []
+            if (frameCounterRef.current % FACE_DETECT_EVERY === 0) {
               const trackerResult = await primaryUserTracker.processFrame(fd, video, allHands, timestamp)
               primaryHands = trackerResult.primaryHands
               // Build a cheap signature so we only push React state on meaningful changes.
@@ -238,10 +259,16 @@ export function useSignRecognition({ apiBase, videoRef }: UseSignRecognitionArgs
                 }
                 prevTrackIdRef.current = trackInfo.trackId ?? null
               }
-            } else if (allHands.length === 0) {
-              // No hands visible: clear primary selection so backend sees an empty list
-              primaryHands = []
+            } else if (allHands.length > 0) {
+              // Non-detection frame: reuse the cached face to drop bystanders.
+              const trackerResult = primaryUserTracker.associateHands(allHands)
+              primaryHands = trackerResult.primaryHands
             }
+
+            // Draw ONLY the primary user's hand skeleton. A bystander's hands
+            // (including someone standing behind the user) are never drawn, so
+            // they are not shown as "detected" and cannot be mistaken for input.
+            landmarksRef.current = primaryHands.map((h) => h.landmarks)
 
             // CRITICAL: Send EVERY frame to the backend, even empty ones.
             // PredictSession counts consecutive no-hand frames to trigger prediction.
@@ -389,14 +416,11 @@ export function useSignRecognition({ apiBase, videoRef }: UseSignRecognitionArgs
       const pending = autoSpeakPendingRef.current
       if (pending && performance.now() - autoSpeakTimerRef.current >= AUTO_SPEAK_DEBOUNCE_MS) {
         autoSpeakPendingRef.current = null
-        const plan = speechPlanForSign(pending.signId, pending.language)
-        if (plan.text) {
-          void speakText(plan.text, pending.language, { dedupeKey: `${pending.language}:${pending.signId}` })
-        }
+        void speakAcceptedSign(pending.signId, pending.language)
       }
     }, AUTO_SPEAK_DEBOUNCE_MS + 50)
     return () => clearInterval(timer)
-  }, [speakText])
+  }, [speakAcceptedSign])
 
   // Cleanup on unmount.
   useEffect(() => {
@@ -422,6 +446,8 @@ export function useSignRecognition({ apiBase, videoRef }: UseSignRecognitionArgs
     detectedSignId,
     confidence,
     sentence,
+    /** Current contents of the recognised-sentence buffer (internal sign IDs). */
+    getSentenceIds: () => sentenceIdsRef.current,
     error,
     autoSpeak,
     setAutoSpeak,

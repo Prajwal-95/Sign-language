@@ -29,7 +29,10 @@ export default function ControlsCard({
   onClear,
   canUndo,
   canSpace,
+  speakDisabled,
   autoSpeak,
+  knSpeaking,
+  wordsWithoutClip,
   onAutoSpeakChange,
   speechPhase,
   speechProvider,
@@ -49,8 +52,14 @@ export default function ControlsCard({
   onClear: () => void
   canUndo: boolean
   canSpace: boolean
+  /** Extra disable condition for Speak (e.g. Kannada clip playback in flight). */
+  speakDisabled?: boolean
   autoSpeak: boolean
   onAutoSpeakChange: (value: boolean) => void
+  /** True while bundled Kannada clips are being played word by word. */
+  knSpeaking?: boolean
+  /** Kannada words from the sentence that have no pre-recorded clip. */
+  wordsWithoutClip?: readonly string[]
   speechPhase: SpeakPhase
   speechProvider: ProviderId | null
   speechError: TtsError | null
@@ -60,13 +69,15 @@ export default function ControlsCard({
   language: SpeechLanguage
   languageLabel: string
 }) {
-  const busy = speechPhase === 'generating' || speechPhase === 'speaking'
+  const busy = speechPhase === 'generating' || speechPhase === 'speaking' || knSpeaking
+  const missingWords: readonly string[] = wordsWithoutClip ?? []
 
   const statusText = ((): string | null => {
     if (speechPhase === 'generating') return `Generating ${languageLabel} speech…`
     if (speechPhase === 'speaking') {
       return `Speaking ${languageLabel}${speechProvider ? ` · ${PROVIDER_LABEL[speechProvider]}` : ''}…`
     }
+    if (knSpeaking) return `Speaking ${languageLabel} (bundled clips)…`
     return null
   })()
 
@@ -86,7 +97,7 @@ export default function ControlsCard({
           <Button
             variant="primary"
             onClick={onSpeak}
-            disabled={!canSpeak || speechPhase === 'generating'}
+            disabled={!canSpeak || speechPhase === 'generating' || speakDisabled}
             className="flex-1 sm:flex-none"
           >
             <Icon name="speaker" size={17} />
@@ -104,7 +115,7 @@ export default function ControlsCard({
           </p>
         ) : null}
 
-        <div className="mt-2.5 grid grid-cols-3 gap-2.5">
+        <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           <Button variant="secondary" onClick={onAddSpace} disabled={!canSpace}>
             Space
           </Button>
@@ -166,6 +177,14 @@ export default function ControlsCard({
             {language === 'en'
               ? `No system voice is available for English on this device. Start the offline speech service (tools\\tts-service\\run.bat) to generate audio instead — the English text below is displayed either way.`
               : `This device has no ${languageLabel} system voice, and the offline speech service is not answering. Start it with tools\\tts-service\\run.bat to generate ${languageLabel} audio locally. The ${languageLabel} text below is displayed either way.`}
+          </p>
+        ) : null}
+
+        {missingWords.length > 0 ? (
+          <p className="mt-3 text-[12.5px] leading-relaxed text-ink-secondary">
+            No pre-recorded Kannada clip for: {missingWords.join(', ')} — those words were
+            skipped when speaking. The Kannada translation is still shown on screen. Start the
+            offline speech service (tools\\tts-service\\run.bat) to speak the full sentence.
           </p>
         ) : null}
       </div>

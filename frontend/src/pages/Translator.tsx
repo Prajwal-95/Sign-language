@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { useWebcam } from '../hooks/useWebcam'
 import { useSignRecognition } from '../hooks/useSignRecognition'
+import { speakKnSentence } from '../services/knClips'
+import { translateSign } from '../services/translation'
 import { API_BASE, checkBackendHealth } from '../services/api'
 import { SUPPORTED_LANGUAGES, type Language } from '../services/translation'
 import HandOverlay from '../components/HandOverlay'
@@ -33,10 +35,21 @@ export default function Translator() {
     document.title = 'Translator · ISL to Speech'
   }, [])
 
-  const { videoRef, status: camStatus, error: camError, start: startCam, stop: stopCam } = useWebcam({
-    width: 640,
-    height: 480,
-  })
+  const {
+    videoRef,
+    status: camStatus,
+    error: camError,
+    start: startCam,
+    stop: stopCam,
+    switchCamera: switchCam,
+    cameras,
+    enumerated,
+    facingMode,
+  } = useWebcam({ width: 640, height: 480 })
+
+  // Front ('user') camera previews are selfie-mirrored; rear ('environment') are
+  // shown as-is so the landmark overlay stays aligned with the preview.
+  const mirrored = facingMode === 'user'
 
   const [backend, setBackend] = useState<BackendState>('checking')
   const [backendModelLoaded, setBackendModelLoaded] = useState(false)
@@ -87,9 +100,53 @@ export default function Translator() {
     stopCam()
   }, [rec, stopCam])
 
+  // Switch front <-> rear camera: stop the current stream, start the newly
+  // selected camera, and stop recognition so the previous tracking state and
+  // in-progress gesture sequence reset cleanly. The recognised sentence buffer
+  // is deliberately PRESERVED - switching cameras must not lose the text the
+  // user has already built. The user presses Start translation to resume
+  // recognition on the new camera. `facingMode` lives in `useWebcam`'s options,
+  // so it survives `stop` / `start`: after the camera has been stopped, pressing
+  // Start restarts recognition on the newly selected camera with the sentence
+  // intact. (The switch control is only rendered while the camera is active.)
+  const switchTranslationCamera = useCallback(async () => {
+    rec.stop()
+    await switchCam()
+  }, [rec, switchCam])
+
   const isRecognizing = rec.status === 'running' || rec.status === 'paused'
   const canSpeak = rec.sentence.trim().length > 0
   const wordCount = rec.sentence.trim() ? rec.sentence.trim().split(/\s+/).length : 0
+
+  // Kannada words that have no pre-recorded clip and were therefore skipped
+  // when the sentence was spoken. Shown as a clear message; the translation
+  // itself is never removed.
+  const [wordsWithoutClip, setWordsWithoutClip] = useState<string[]>([])
+  const [isSpeakingKn, setIsSpeakingKn] = useState(false)
+
+  // Speak the whole recognised sentence. Kannada plays the bundled vocabulary
+  // clips word by word, in sentence order; every other language uses the
+  // normal speech pipeline (system voice or local offline service).
+  const speakSentence = useCallback(async () => {
+    setWordsWithoutClip([])
+    if (rec.language === 'kn') {
+      setIsSpeakingKn(true)
+      try {
+        const result = await speakKnSentence(rec.getSentenceIds(), 'kn')
+        if (result.missing.length) {
+          setWordsWithoutClip(
+            result.missing
+              .map((id) => translateSign(id, 'kn'))
+              .filter((text): text is string => text.length > 0),
+          )
+        }
+      } finally {
+        setIsSpeakingKn(false)
+      }
+    } else {
+      void rec.speakAll()
+    }
+  }, [rec.language, rec.getSentenceIds, rec.speakAll])
   const languageClass = LANGUAGE_FONT_CLASS[rec.language]
 
   const faceCount = rec.primaryUserResult?.allFaces.length ?? 0
@@ -121,10 +178,15 @@ export default function Translator() {
         autoPlay
         playsInline
         muted
-        className="video-mirror h-full w-full object-cover"
+        className={`${mirrored ? 'video-mirror' : ''} h-full w-full object-cover`}
         aria-label="Live webcam preview with hand-landmark overlay"
       />
-        <HandOverlay videoRef={videoRef} landmarksRef={rec.landmarksRef} active={rec.status === 'running'} />
+        <HandOverlay
+          videoRef={videoRef}
+          landmarksRef={rec.landmarksRef}
+          active={rec.status === 'running'}
+          mirrored={mirrored}
+        />
       <PrimaryUserDebugOverlay
         videoRef={videoRef}
         primaryUserResult={rec.primaryUserResult}
@@ -269,6 +331,21 @@ export default function Translator() {
                   </Button>
                 ) : null}
 
+                {/* Front/rear camera switch — only offered when a switch is
+                     meaningful (both cameras reported, or enumeration is still
+                     inconclusive). Hidden on single-camera desktops so the
+                     desktop experience is unchanged. */}
+                {(camStatus === 'active' && (!enumerated || (cameras.user && cameras.environment))) ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => void switchTranslationCamera()}
+                  >
+                    <Icon name="camera" size={15} />
+                    {mirrored ? 'Switch to rear camera' : 'Switch to front camera'}
+                  </Button>
+                ) : null}
+
               </>
             }
             footnote={
@@ -316,7 +393,7 @@ export default function Translator() {
           <ControlsCard
             headingId="controls-heading"
             canSpeak={canSpeak}
-            onSpeak={rec.speakAll}
+            onSpeak={speakSentence}
             onStopSpeech={rec.stopSpeechAll}
             onRetrySpeech={() => void rec.retrySpeech()}
             onAddSpace={rec.addSpace}
@@ -324,11 +401,14 @@ export default function Translator() {
             onClear={() => setConfirmClear(true)}
             canUndo={Boolean(rec.sentence)}
             canSpace={isRecognizing}
+            speakDisabled={isSpeakingKn}
             autoSpeak={rec.autoSpeak}
             onAutoSpeakChange={(value) => {
               rec.setAutoSpeak(value)
-              if (value && rec.sentence.trim()) rec.speakAll()
+              if (value && rec.sentence.trim()) void speakSentence()
             }}
+            knSpeaking={isSpeakingKn}
+            wordsWithoutClip={wordsWithoutClip}
             speechPhase={rec.speech.phase}
             speechProvider={rec.speech.provider}
             speechError={rec.speech.error}

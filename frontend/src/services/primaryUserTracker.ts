@@ -165,11 +165,24 @@ const MAX_FACE_AREA_RATIO = 0.85
  * the user sits in the middle of their own webcam, while a passer-by is off to
  * one side. Size saturates early so that simply moving toward the camera cannot
  * out-rank being centred.
+ *
+ * Tuned STRICT: centring dominates hard, so a person who is merely closer to the
+ * camera (bigger face) can never out-score the person sitting in the centre.
  */
-const CENTER_WEIGHT = 0.5
-const SIZE_WEIGHT = 0.25
-const CONFIDENCE_WEIGHT = 0.25
+const CENTER_WEIGHT = 0.7
+const SIZE_WEIGHT = 0.1
+const CONFIDENCE_WEIGHT = 0.2
 const SIZE_SATURATION_AREA = 0.05
+
+/**
+ * STRICT centre gate. The PRIMARY user must sit within this horizontal distance
+ * of the frame centre (|centerX - 0.5|). Anyone further to the side is NOT
+ * eligible to be the primary signer - their hands are never recognised, even if
+ * they are the only person in frame. Side faces are still kept as hand-ownership
+ * candidates so a bystander's hand is rejected as "belongs to another person"
+ * rather than mis-assigned to the centre user.
+ */
+const PRIMARY_CENTER_BAND = 0.2
 
 /** A challenger must beat the incumbent by this factor before identity flips. */
 const SWITCH_FACTOR = 1.2
@@ -191,17 +204,31 @@ const DEPTH_OWNER_WEIGHT = 0.15
 const INITIAL_HAND_TO_FACE_RATIO = 0.6
 const HAND_RATIO_ADAPT = 0.1
 /**
- * The depth cue exists to tell people APART, so it is only meaningful when
- * there is more than one person in frame. With a single face, geometry alone
- * decides and the seeded hand/face ratio cannot lock anybody out.
+ * Depth (apparent hand-size) gate.
  *
- * With a competitor present the gate is tight from the start - that is exactly
- * the case it was added for - and relaxes only marginally as this person's real
- * proportions are learned from the hands already accepted.
+ * This is the cue that tells the PRIMARY user's hands apart from a bystander's
+ * hand that reaches into the centre of the frame. Both hands can be geometrically
+ * inside the primary's torso, so geometry alone cannot reject the intruder - only
+ * the fact that a hand at a different distance has a different apparent size can.
+ *
+ * The gate is now ALWAYS finite and active, even with a single face in frame. It
+ * starts permissive enough to learn the primary user's real hand/face proportions
+ * from the hands already accepted, then tightens. A bystander's hand - being at a
+ * different depth - has a mismatched size and is rejected as `depth_mismatch`,
+ * even when it is placed dead centre.
  */
-const DEPTH_TOLERANCE_CONTESTED = 0.65
+const DEPTH_TOLERANCE_CONTESTED = 0.5
+const DEPTH_TOLERANCE_SINGLE = 0.6
 const DEPTH_TOLERANCE_SETTLED = 0.45
-const DEPTH_TOLERANCE_SETTLE_FRAMES = 20
+const DEPTH_TOLERANCE_SETTLE_FRAMES = 12
+/**
+ * Bootstrap tolerance for the "largest hand in frame" test, used only while the
+ * primary user's hand/face ratio is still unknown (single centred face). A hand
+ * must be at least exp(-this) of the largest hand's apparent size - i.e. within
+ * ~65% - so the closest (primary) hand is always accepted while a clearly
+ * smaller background hand is not.
+ */
+const DEPTH_TOLERANCE_BOOTSTRAP = 0.5
 
 /** Gate for matching a detection to an existing hand track. */
 const HAND_MATCH_GATE = 0.12
@@ -282,6 +309,15 @@ export function scoreFace(face: FaceBox, frameCenterX = 0.5): number {
   )
 }
 
+/**
+ * STRICT centre gate: a face is eligible to be the primary signer only when it
+ * sits within PRIMARY_CENTER_BAND of the horizontal frame centre. This is what
+ * excludes a person standing off to one side, regardless of their size.
+ */
+export function isCenterEligible(face: FaceBox, frameCenterX = 0.5): boolean {
+  return Math.abs(face.centerX - frameCenterX) <= PRIMARY_CENTER_BAND
+}
+
 function getHandCenter(hand: HandData): { x: number; y: number } {
   const wrist = hand.landmarks[0]
   if (!wrist) return { x: 0.5, y: 0.5 }
@@ -358,6 +394,22 @@ interface FaceCandidate {
   score: number
 }
 
+/**
+ * The outcome of the most recent face detection, kept so that hands can be
+ * filtered on frames where detection is skipped (it is expensive and only needs
+ * to run every Nth frame). The cached identity is only ever a couple of frames
+ * old, well inside the tracker's grace period.
+ */
+interface DetectionCache {
+  selectedFace: FaceBox | null
+  candidates: FaceCandidate[]
+  isStable: boolean
+  primaryConfidence: number
+  trackAge: number
+  selectedReason: string
+  allFaces: FaceBox[]
+}
+
 export class PrimaryUserTracker {
   private currentTrack: TrackedUser | null = null
   private frameCount = 0
@@ -365,6 +417,8 @@ export class PrimaryUserTracker {
   private debugMode = false
   private handTracks: HandTrack[] = []
   private nextHandTrackId = 1
+  private lastDetection: DetectionCache | null = null
+  private primaryHandAccepted = false
 
   setDebugMode(enabled: boolean) {
     this.debugMode = enabled
@@ -407,14 +461,21 @@ export class PrimaryUserTracker {
     let primaryConfidence = 0
 
     /* ---------------- 1. identity ---------------- */
-    if (byScore.length > 0) {
-      const best = byScore[0]
+    // STRICT: only a face sitting within the centre band may become the primary
+    // signer. Off-centre (side) faces are never selected, so a person standing to
+    // one side is never recognised - but they remain in `candidates` below so
+    // their hands are still rejected as belonging to somebody else.
+    const eligible = byScore.filter((c) => isCenterEligible(c.face))
+    const best = eligible[0] ?? null
 
+    if (best) {
       if (this.currentTrack) {
-        const match = candidates.find((c) => this.facesMatch(this.currentTrack!.face, c.face))
+        const match = candidates.find(
+          (c) => isCenterEligible(c.face) && this.facesMatch(this.currentTrack!.face, c.face),
+        )
         if (match) {
-          // Incumbent is still visible: keep it. Identity does not move because
-          // somebody else briefly scored higher on one frame.
+          // Incumbent is still visible AND still centred: keep it. Identity does
+          // not move because somebody else briefly scored higher on one frame.
           this.currentTrack.face = match.face
           this.currentTrack.estimatedTorso = match.torso
           this.currentTrack.lastSeenFrame = this.frameCount
@@ -453,6 +514,8 @@ export class PrimaryUserTracker {
         }
       }
     } else if (this.currentTrack) {
+      // No centred face this frame (nobody in the centre band, or nobody at
+      // all): hold the identity briefly through a dropout, then release it.
       if (this.frameCount - this.currentTrack.lastSeenFrame <= MAX_LOST_FRAMES) {
         selectedFace = this.currentTrack.face
         selectedReason = 'track_maintained_no_detections'
@@ -460,6 +523,8 @@ export class PrimaryUserTracker {
         this.currentTrack = null
         selectedReason = 'track_expired'
       }
+    } else {
+      selectedReason = eligible.length === 0 && byScore.length > 0 ? 'no_center_face' : 'no_faces'
     }
 
     if (this.currentTrack) {
@@ -467,6 +532,54 @@ export class PrimaryUserTracker {
       isStable = this.currentTrack.stabilityFrames >= MIN_STABILITY_FRAMES
       primaryConfidence = this.currentTrack.selectionConfidence
     }
+
+    const cache: DetectionCache = {
+      selectedFace,
+      candidates,
+      isStable,
+      primaryConfidence,
+      trackAge,
+      selectedReason,
+      allFaces,
+    }
+    this.lastDetection = cache
+    return this.runAssociation(hands, cache)
+  }
+
+  /**
+   * Filter `hands` down to ONLY the primary (seated) user's hands using the most
+   * recent cached face detection, WITHOUT running face detection again.
+   *
+   * The recognition loop calls this on every frame; the expensive face detector
+   * only runs every Nth frame via processFrame(). Because this runs every frame,
+   * a bystander's hands are dropped on EVERY frame - not just the detection
+   * frames - which is what stops other people from being recognised.
+   */
+  associateHands(hands: HandData[]): PrimaryUserResult {
+    this.frameCount++
+    if (!this.lastDetection) {
+      return {
+        primaryFace: null,
+        primaryHands: [],
+        allFaces: [],
+        allHands: hands,
+        handAssociations: [],
+        isStable: false,
+        primaryUserConfidence: 0,
+        debugInfo: {
+          candidateCount: 0,
+          selectedReason: 'no_detection_yet',
+          trackAge: 0,
+          primaryConfidence: 0,
+          torsoRegion: null,
+        },
+      }
+    }
+    return this.runAssociation(hands, this.lastDetection)
+  }
+
+  private runAssociation(hands: HandData[], cache: DetectionCache): PrimaryUserResult {
+    const { selectedFace, candidates, isStable, primaryConfidence, trackAge, selectedReason, allFaces } = cache
 
     /* ---------------- 2. hand ownership ---------------- */
     // While the primary face is held through a detection dropout there is no
@@ -484,6 +597,16 @@ export class PrimaryUserTracker {
     const handTrackOf = this.matchHandTracks(hands)
     const handAssociations: HandAssociation[] = new Array(hands.length)
     const primaryHands: HandData[] = []
+
+    // The primary user sits closest to their own webcam, so their hands are the
+    // LARGEST hands in frame. This max is the bootstrap reference: before the
+    // user's hand/face ratio is learned, a hand is accepted only if it is close
+    // to this largest size. A smaller, farther "person behind" hand is rejected.
+    let maxHandScale = 0
+    for (const h of hands) {
+      const s = getHandScale(h)
+      if (s > maxHandScale) maxHandScale = s
+    }
 
     for (let i = 0; i < hands.length; i++) {
       const hand = hands[i]
@@ -535,20 +658,30 @@ export class PrimaryUserTracker {
       let confidence = 0
       let reason = 'no_faces'
 
-      // Apparent size must agree with the owning face REGARDLESS of geometry -
-      // the torso test on its own cannot tell whose arm is in front of it. The
-      // gate is only applied when somebody else is in frame to be confused with;
-      // with a single face, geometry is enough and the learned ratio cannot
-      // lock the user out.
+      // Decide whether this hand's apparent size is plausibly the PRIMARY user's.
+      //
+      // Two regimes:
+      //  - NOT yet learned AND only the primary face is present: bootstrap by
+      //    SIZE. The primary user is closest to the camera, so their hand is the
+      //    largest in frame. Accept hands close to that largest size. This
+      //    guarantees the centre user is tracked from the very first frame,
+      //    regardless of their exact proportions.
+      //  - Learned, OR someone else's face is in frame (contested): use the
+      //    learned hand/face ratio. A smaller, farther "person behind" hand has a
+      //    large size mismatch and is rejected, even at the centre.
       const contested = candidates.length > 1
-      const settled = this.currentTrack
-        ? Math.min(1, this.currentTrack.stabilityFrames / DEPTH_TOLERANCE_SETTLE_FRAMES)
-        : 0
-      const depthTolerance = contested
-        ? DEPTH_TOLERANCE_CONTESTED +
-          (DEPTH_TOLERANCE_SETTLED - DEPTH_TOLERANCE_CONTESTED) * settled
-        : Number.POSITIVE_INFINITY
-      const depthOk = mismatch <= depthTolerance
+      let depthOk: boolean
+      if (!contested && !this.primaryHandAccepted) {
+        depthOk =
+          maxHandScale > 1e-6 && scale >= maxHandScale * Math.exp(-DEPTH_TOLERANCE_BOOTSTRAP)
+      } else {
+        const settled = this.primaryHandAccepted
+          ? Math.min(1, this.currentTrack ? this.currentTrack.stabilityFrames / DEPTH_TOLERANCE_SETTLE_FRAMES : 1)
+          : 0
+        const baseTolerance = contested ? DEPTH_TOLERANCE_CONTESTED : DEPTH_TOLERANCE_SINGLE
+        const depthTolerance = baseTolerance + (DEPTH_TOLERANCE_SETTLED - baseTolerance) * settled
+        depthOk = mismatch <= depthTolerance
+      }
 
       if (!selectedFace || !this.currentTrack) {
         reason = 'no_primary_face'
@@ -581,6 +714,7 @@ export class PrimaryUserTracker {
       if (isPrimary) {
         primaryHands.push(hand)
         this.adaptHandToFaceRatio(scale, owner!.face)
+        this.primaryHandAccepted = true
       }
 
       // Fold this frame into the hand's track so the next frame has real
@@ -766,6 +900,8 @@ export class PrimaryUserTracker {
     this.nextTrackId = 1
     this.nextHandTrackId = 1
     this.handTracks = []
+    this.lastDetection = null
+    this.primaryHandAccepted = false
   }
 
   getTrackInfo() {
