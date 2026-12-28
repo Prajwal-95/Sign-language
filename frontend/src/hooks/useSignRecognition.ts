@@ -237,9 +237,9 @@ export function useSignRecognition({ apiBase, videoRef }: UseSignRecognitionArgs
             // Determine which hands belong to the primary user.
             // Face detection is expensive, so it runs only every FACE_DETECT_EVERY-th
             // frame; on every OTHER frame we still filter hands against the cached
-            // detection via associateHands(). This guarantees ONLY the seated user's
-            // hands are ever sent to the backend — a bystander's hands are dropped on
-            // EVERY frame, not just the detection frames.
+            // detection via associateHands(). Hands belonging to other detected
+            // people are dropped on every frame, not just the detection frames. With
+            // a single face the restored pre-strict rule applies: geometry alone decides.
             let primaryHands: HandData[] = []
             if (frameCounterRef.current % FACE_DETECT_EVERY === 0) {
               const trackerResult = await primaryUserTracker.processFrame(fd, video, allHands, timestamp)
@@ -265,9 +265,9 @@ export function useSignRecognition({ apiBase, videoRef }: UseSignRecognitionArgs
               primaryHands = trackerResult.primaryHands
             }
 
-            // Draw ONLY the primary user's hand skeleton. A bystander's hands
-            // (including someone standing behind the user) are never drawn, so
-            // they are not shown as "detected" and cannot be mistaken for input.
+            // Draw the hands the tracker attributed to the primary user. With a
+            // single detected face the restored pre-strict rule applies, so a hand
+            // geometrically inside that person's reach is treated as theirs.
             landmarksRef.current = primaryHands.map((h) => h.landmarks)
 
             // CRITICAL: Send EVERY frame to the backend, even empty ones.

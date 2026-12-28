@@ -239,22 +239,26 @@ describe('rejecting other people\'s hands', () => {
   })
 
   it('rejects a bystander hand that appears at the centre while the primary is signing', async () => {
-    // Realistic case: the centre user is signing (their larger hand establishes
-    // the ratio), then a bystander's SMALLER hand appears at the centre too. The
-    // learned depth gate keeps the primary hand and rejects the intruder.
-    await prime(tracker, [face(CENTRED)], 4)
+    // Realistic case: the centre user is signing, then a bystander's SMALLER
+    // hand appears at the centre too. With BOTH faces visible the contested depth
+    // gate is active and keeps the primary hand. With only the primary's face
+    // visible the restored pre-strict logic has no size gate at all, so a
+    // geometrically overlapping hand would be accepted - see the single-face
+    // tradeoff test further down.
+    await prime(tracker, [face(CENTRED), face(BEHIND_LEFT)], 4)
     const first = await tracker.processFrame(
-      detector([face(CENTRED)]),
+      detector([face(CENTRED), face(BEHIND_LEFT)]),
       VIDEO,
-      [hand(0.5, 0.55, CENTRED_HAND_SCALE)],
+      [hand(0.5, 0.55, CENTRED_HAND_SCALE, 'Right')],
       500,
     )
     assert.equal(first.primaryHands.length, 1, 'the primary user is tracked')
+    assert.equal(first.primaryHands[0].handedness, 'Right')
 
     const result = await tracker.processFrame(
-      detector([face(CENTRED)]),
+      detector([face(CENTRED), face(BEHIND_LEFT)]),
       VIDEO,
-      [hand(0.5, 0.55, CENTRED_HAND_SCALE), hand(0.45, 0.5, BEHIND_HAND_SCALE, 'Left')],
+      [hand(0.5, 0.55, CENTRED_HAND_SCALE, 'Right'), hand(0.45, 0.5, BEHIND_HAND_SCALE, 'Left')],
       533,
     )
     assert.equal(result.primaryHands.length, 1, 'only the primary hand is kept')
@@ -265,26 +269,48 @@ describe('rejecting other people\'s hands', () => {
   })
 
   it('rejects a smaller person-behind hand at the centre once the primary size is learned', async () => {
-    // After the real user has signed once, the gate is tight. A person standing
-    // BEHIND them (farther away, so a smaller apparent hand) who reaches into the
-    // centre is rejected by the learned depth gate - not recognised.
-    await prime(tracker, [face(CENTRED)], 4)
+    // After the real user has signed once, the contested gate is tight. A person
+    // standing BEHIND them (farther away, so a smaller apparent hand) who reaches
+    // into the centre is rejected - provided their face is also detected. With a
+    // single face the restored pre-strict logic has no size gate and would accept
+    // the overlapping hand; that is the documented tradeoff.
+    await prime(tracker, [face(CENTRED), face(BEHIND_LEFT)], 4)
     const first = await tracker.processFrame(
-      detector([face(CENTRED)]),
+      detector([face(CENTRED), face(BEHIND_LEFT)]),
       VIDEO,
-      [hand(0.5, 0.55, CENTRED_HAND_SCALE)],
+      [hand(0.5, 0.55, CENTRED_HAND_SCALE, 'Right')],
       500,
     )
     assert.equal(first.primaryHands.length, 1, 'the primary user is accepted')
 
     const behind = await tracker.processFrame(
-      detector([face(CENTRED)]),
+      detector([face(CENTRED), face(BEHIND_LEFT)]),
       VIDEO,
-      [hand(0.5, 0.5, BEHIND_HAND_SCALE)],
+      [hand(0.5, 0.5, BEHIND_HAND_SCALE, 'Left')],
       533,
     )
     assert.equal(behind.primaryHands.length, 0, 'the person behind must be ignored')
-    assert.equal(behind.handAssociations[0].reason, 'depth_mismatch')
+    assert.notEqual(behind.handAssociations[0].reason, 'inside_primary_torso')
+    assert.notEqual(behind.handAssociations[0].reason, 'within_primary_reach')
+  })
+
+  it('accepts a smaller hand at the centre when only one face is visible (restored tradeoff)', async () => {
+    // The pre-strict rule had no size gate with a single face: geometry alone
+    // decided, so a hand overlapping the only detected person's torso/reach was
+    // accepted even when it was much smaller. This is the known cost of restoring
+    // the old behaviour; a second detected face re-enables the contested size gate.
+    await prime(tracker, [face(CENTRED)], 4)
+    const result = await tracker.processFrame(
+      detector([face(CENTRED)]),
+      VIDEO,
+      [hand(0.5, 0.55, CENTRED_HAND_SCALE, 'Right'), hand(0.45, 0.5, BEHIND_HAND_SCALE, 'Left')],
+      533,
+    )
+    assert.equal(
+      result.primaryHands.length,
+      2,
+      'single face: geometry alone decides (restored pre-strict behaviour)',
+    )
   })
 
   it('accepts both of the centre user\'s hands', async () => {
@@ -572,19 +598,14 @@ describe('between detection frames', () => {
 
 describe('coordinates', () => {
   it('uses MediaPipe model space, not the mirrored preview', async () => {
-    // A person at model x = 0.32 is on the model-left, but still inside the
-    // strict centre band so they remain eligible. Mirroring is applied by CSS
-    // for display only, so the tracker must treat 0.32 as left-of-centre - if it
-    // mirrored internally, this face would read as 0.68 and the assertion below
-    // would fail.
-    const modelLeft: FaceSpec = { cx: 0.32, cy: 0.3, w: 0.2, h: 0.24 }
+    // A person at model x = 0.2 is on the model-left. Mirroring is applied by CSS
+    // for display only, so the tracker must treat 0.2 as off-centre - if it
+    // mirrored internally, this face would look centred and win.
+    const modelLeft: FaceSpec = { cx: 0.2, cy: 0.3, w: 0.2, h: 0.24 }
     await prime(tracker, [face(modelLeft)], 4)
     const result = await tracker.processFrame(detector([face(modelLeft)]), VIDEO, [], 500)
     assert.ok(result.primaryFace)
-    assert.ok(
-      Math.abs(result.primaryFace.centerX - 0.32) < 1e-6,
-      'model-space x must be preserved (not mirrored to 0.68)',
-    )
+    assert.equal(result.primaryFace.centerX, 0.2)
     // A truly centred face must out-score the model-left one.
     const centredScore = scoreFace(faceBox(CENTRED))
     const leftScore = scoreFace(faceBox(modelLeft))
@@ -594,9 +615,11 @@ describe('coordinates', () => {
     )
   })
 
-  it('rejects an off-centre face as primary even when it is the only person', async () => {
-    // STRICT: somebody sitting well to the side must never be recognised, even
-    // with nobody else in frame. Their hands are dropped, not guessed at.
+  it('accepts an off-centre face as primary when it is the only person', async () => {
+    // Restored pre-strict behaviour: with no competing face, geometry alone
+    // decides, so a person sitting well to the side is still recognised. The
+    // strict 0.2 centre band from 4c9ea93 was reverted because it dropped the
+    // signer whenever their face sat more than 0.2 from the centre.
     const sideOnly: FaceSpec = { cx: 0.12, cy: 0.3, w: 0.2, h: 0.24 }
     await prime(tracker, [face(sideOnly)], 4)
     const result = await tracker.processFrame(
@@ -605,8 +628,9 @@ describe('coordinates', () => {
       [hand(0.12, 0.55, CENTRED_HAND_SCALE)],
       500,
     )
-    assert.equal(result.primaryFace, null, 'a side person must not become primary')
-    assert.equal(result.primaryHands.length, 0, 'a side person\'s hands must be ignored')
+    assert.ok(result.primaryFace, 'a single off-centre person is still the primary')
+    assert.equal(result.primaryFace.centerX, 0.12)
+    assert.equal(result.primaryHands.length, 1, 'their hands must be recognised')
   })
 
   it('normalises face boxes from pixel detector output', async () => {
